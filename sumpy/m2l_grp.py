@@ -177,13 +177,15 @@ def build_grp_interaction(
         list2_offset_nbr = offset_nbr[
             list2_tgt_child_in_half, src_child_in_parent]
 
-        # Each row of offset_classes represents one (tgt half, src parent) pair,
-        # and its columns represent the offset numbers. Unused entries are -1.
-        offset_classes = np.full((ntgt_half_src_parents, 18), -1, dtype=np.int32)
+        # Each row of translation_class_indices represents one (tgt half, src parent)
+        # pair, and its columns represent the offset numbers. Unused entries are -1.
+        translation_class_indices = np.full(
+            (ntgt_half_src_parents, 18), -1, dtype=np.int32)
         list2_classes = (
             translation_class_ids[list2_src_start:list2_src_stop]
             - translation_class_level_starts[lev])
-        offset_classes[tgt_half_src_parent_indices, list2_offset_nbr] = list2_classes
+        translation_class_indices[
+            tgt_half_src_parent_indices, list2_offset_nbr] = list2_classes
 
         # ===== Upload the per-level arrays =====
 
@@ -194,7 +196,7 @@ def build_grp_interaction(
             "tgt_half_src_parents": tgt_half_src_parents.astype(np.int32),
             "masks": masks,
             "src_child_masks": src_child_masks,
-            "offset_classes": offset_classes,
+            "translation_class_indices": translation_class_indices,
         }
         levels[lev] = {
             name: actx.freeze(actx.from_numpy(values))
@@ -209,58 +211,62 @@ def m2l_grp_kernel(nbins: int) -> lp.TranslationUnit:
     # ===== Init instructions for (itgt_half, ibin) =====
 
     tgt_child_init = [f"""
-        <> acc_{child} = 0.0j {{id=init_{child}}}
+        <> tgt_child_{child}_bin = 0.0j {{id=init_tgt_{child}_bin}}
         """ for child in range(4)]
 
-    # ===== Load instructions for (itgt_half, isrc_parent, ibin) =====
+    # ===== Load instructions for (itgt_half, itgt_half_src_parent, ibin) =====
 
     # Each src_child_mask has 8 bits, one bit for each src child. For a given
-    # (itgt_half, isrc_parent, ibin), we load only the src children whose bit is set.
-    src_child_loads = [f"""
+    # (itgt_half, itgt_half_src_parent, ibin), load only the src children whose
+    # bit is set.
+    src_child_bin_loads = [f"""
         if src_child_mask & {1 << child}
-            <> src_{child} = \
+            <> src_child_{child}_bin = \
                 src_expansions[src_children[src_parent, {child}], ibin] \
                 {{id=load_{child}}}
         end
         """ for child in range(8)]
 
-    # ===== Update instructions for (itgt_half, isrc_parent, ibin) =====
+    # ===== Update instructions for (itgt_half, itgt_half_src_parent, ibin) =====
 
     # The number of distinct offsets between the children of (tgt half, src parent)
     # is (at most) 18, with numbering defined in offset_nbr.
     children = np.array(list(product(range(2), repeat=3)), dtype=np.int32)
     offset_nbr = (children[:4, None] - children[None, :] + 1) @ [3**2, 3, 1]
 
-    tgt_child_updates = []
+    tgt_child_bin_updates = []
     for offset in range(18):
         # Each read waits for the previous offset's updates.
-        previous = "init_*:load_*" if offset == 0 else f"update_*_{offset-1}"
+        previous = "init_*:load_[0-7]" if offset == 0 else f"update_*_{offset-1}"
 
         targets, sources = np.where(offset_nbr == offset)
         bits = [1 << (8*int(t) + int(s)) for t, s in zip(targets, sources, strict=True)]
         # Load the M2L translation class data.
-        tgt_child_updates.append(f"""
+        tgt_child_bin_updates.append(f"""
             if mask & {sum(bits)}
-                <> translation_classes_data_{offset} = \
+                <> translation_coeff_{offset}_bin = \
                     translation_classes_data[
-                        offset_classes[isrc_parent, {offset}], ibin] \
-                    {{id=read_{offset}, dep={previous}}}
+                        translation_class_indices[itgt_half_src_parent, {offset}],
+                        ibin] \
+                    {{id=load_translation_{offset}_bin, dep={previous}}}
             """)
         for t, s, bit in zip(targets, sources, bits, strict=True):
-            tgt_child_updates.append(f"""
+            tgt_child_bin_updates.append(f"""
                 if mask & {bit}
-                    acc_{t} = acc_{t} + src_{s} * translation_classes_data_{offset} \
-                        {{id=update_{t}_{offset}, dep=read_{offset}}}
+                    tgt_child_{t}_bin = tgt_child_{t}_bin + \
+                        src_child_{s}_bin * translation_coeff_{offset}_bin \
+                        {{id=update_{t}_{offset},
+                          dep=load_translation_{offset}_bin}}
                 end
                 """)
-        tgt_child_updates.append("end")
+        tgt_child_bin_updates.append("end")
 
     # ===== Store instructions for (itgt_half, ibin) =====
 
     tgt_child_stores = [f"""
         <> tgt_half_child_{child} = tgt_half_children[itgt_half, {child}]
         if tgt_half_child_{child} >= 0
-            tgt_expansions[tgt_half_child_{child}, ibin] = acc_{child} \
+            tgt_expansions[tgt_half_child_{child}, ibin] = tgt_child_{child}_bin \
                 {{id=write_{child}, dep=update_{child}_*, nosync=write_*}}
         end
         """ for child in range(4)]
@@ -269,18 +275,18 @@ def m2l_grp_kernel(nbins: int) -> lp.TranslationUnit:
 
     program = make_loopy_program(
         [f"{{[itgt_half, ibin]: 0 <= itgt_half < ntgt_halves and 0 <= ibin < {nbins}}}",
-         "{[isrc_parent]: isrc_parent_start <= isrc_parent < isrc_parent_stop}"],
+         "{[itgt_half_src_parent]: grp_start <= itgt_half_src_parent < grp_stop}"],
         [
             "for itgt_half, ibin",
                 *tgt_child_init,
-                "<> isrc_parent_start = tgt_half_src_parent_starts[itgt_half]",
-                "<> isrc_parent_stop = tgt_half_src_parent_starts[itgt_half+1]",
-                "for isrc_parent",
-                    "<> src_parent = tgt_half_src_parents[isrc_parent]",
-                    "<> src_child_mask = src_child_masks[isrc_parent]",
-                    "<> mask = masks[isrc_parent]",
-                    *src_child_loads,
-                    *tgt_child_updates,
+                "<> grp_start = tgt_half_src_parent_starts[itgt_half]",
+                "<> grp_stop = tgt_half_src_parent_starts[itgt_half+1]",
+                "for itgt_half_src_parent",
+                    "<> src_parent = tgt_half_src_parents[itgt_half_src_parent]",
+                    "<> src_child_mask = src_child_masks[itgt_half_src_parent]",
+                    "<> mask = masks[itgt_half_src_parent]",
+                    *src_child_bin_loads,
+                    *tgt_child_bin_updates,
                 "end",
                 *tgt_child_stores,
             "end",
@@ -301,7 +307,7 @@ def m2l_grp_kernel(nbins: int) -> lp.TranslationUnit:
                          shape=("ntgt_half_src_parents",)),
             lp.GlobalArg("masks", np.uint32,
                          shape=("ntgt_half_src_parents",)),
-            lp.GlobalArg("offset_classes", np.int32,
+            lp.GlobalArg("translation_class_indices", np.int32,
                          shape=("ntgt_half_src_parents", 18)),
             lp.ValueArg("nboxes_lev,nclasses,ntgt_halves,nsrc_parents", np.int32),
             lp.ValueArg("ntgt_half_src_parents", np.int32),
